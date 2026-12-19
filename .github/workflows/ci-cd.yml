@@ -82,14 +82,18 @@ jobs:
             "$EC2_USER@$EC2_HOST" "
               set -e
               docker pull $IMAGE
-              docker rm -f bankapp
+              docker rm -f bankapp-candidate 2>/dev/null || true
               docker run -d \
-                --name bankapp \
+                --name bankapp-candidate \
                 --network bankapp \
-                -p 8081:8080 \
+                -p 8082:8080 \
                 --env-file /home/ubuntu/bankapp.env \
-                --restart unless-stopped \
                 $IMAGE
+
               sleep 15
-              curl -f http://localhost:8081/login
+              curl -f http://localhost:8082/login
+
+              docker rm -f bankapp
+              docker rename bankapp-candidate bankapp
+              docker update --restart unless-stopped bankapp
             "
