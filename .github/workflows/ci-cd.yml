@@ -86,12 +86,12 @@ jobs:
               docker run -d \
                 --name bankapp-candidate \
                 --network bankapp \
-                -p 8082:8080 \
+                -p 8081:8080 \
                 --env-file /home/ubuntu/bankapp.env \
                 $IMAGE
 
               sleep 15
-              curl -f http://localhost:8082/login
+              curl -f http://localhost:8081/login
 
               docker rm -f bankapp
               docker rename bankapp-candidate bankapp
