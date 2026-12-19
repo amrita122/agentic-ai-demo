@@ -1,17 +1,20 @@
 
 from openai import OpenAI
 from pathlib import Path
+import json
 import os
+import re
 import sys
 
 MODEL = "openai/gpt-oss-120b"
+
 LOG_DIR = Path("failure-logs")
 REPORT_FILE = Path("ai-agent/report.md")
+PLAN_FILE = Path("ai-agent/remediation.json")
 
 MAX_TOTAL_CHARS = 12000
 MAX_FILE_CHARS = 5000
 
-# Process the most useful diagnostic files first.
 PRIORITY = {
     "cd-deploy.log": 1,
     "ci-build.log": 2,
@@ -33,10 +36,8 @@ def create_client():
 
 
 def get_priority(path):
-    name = path.name
-
     for pattern, priority in PRIORITY.items():
-        if name == pattern or name.startswith(pattern):
+        if path.name == pattern or path.name.startswith(pattern):
             return priority
 
     return 5
@@ -52,7 +53,6 @@ def collect_logs():
         and path.suffix.lower() in {".log", ".txt", ".xml"}
     ]
 
-    # Local testing fallback
     if not files:
         local_log = Path("ai-agent/build.log")
         if local_log.exists():
@@ -86,11 +86,7 @@ def collect_logs():
             print(f"Could not read {path}: {error}")
             continue
 
-        limit = min(MAX_FILE_CHARS, remaining)
-
-        # Keep the end of each log, where the failure
-        # and exit-code messages commonly appear.
-        content = content[-limit:]
+        content = content[-min(MAX_FILE_CHARS, remaining):]
 
         if not content.strip():
             continue
@@ -100,7 +96,6 @@ def collect_logs():
         )
 
         total_chars += len(content)
-
         print(f"Included {path.name}: {len(content)} characters")
 
     if not sections:
@@ -124,47 +119,42 @@ You are an expert DevOps failure investigation agent.
 
 PROJECT ARCHITECTURE:
 
-- Source code: Spring Boot BankApp.
-- CI: GitHub Actions with Maven and Java 17.
-- Docker image build and push: Docker Buildx.
-- Container registry: GitHub Container Registry (GHCR).
-- Deployment target: Ubuntu EC2 instance.
-- Deployment connection: SSH.
-- Runtime: Docker container.
+- Application: Spring Boot BankApp.
+- CI: GitHub Actions, Maven, Java 17.
+- Image build: Docker Buildx.
+- Registry: GitHub Container Registry.
+- Deployment: Ubuntu EC2 over SSH.
+- Runtime: Docker.
 - Docker network: bankapp.
+- Existing application container: bankapp.
 - Candidate container: bankapp-candidate.
-- Application container: bankapp.
-- Application port: 8080.
-- EC2 candidate host port: 8081.
-- Deployment health check: curl http://localhost:8081/login.
-- Environment configuration: /home/ubuntu/bankapp.env.
+- Application container port: 8080.
+- Existing EC2 host port: 8081.
+- Environment file: /home/ubuntu/bankapp.env.
 
 INVESTIGATION RULES:
 
-1. Analyze every supplied file separately.
-2. Prioritize deployment and CI failure logs over successful build logs.
-3. Identify the exact failed command and error message.
-4. Distinguish confirmed root causes from possible causes.
-5. Never suggest Kubernetes, ECS, or unrelated infrastructure.
-6. Do not invent missing log evidence.
-7. Never execute commands or modify infrastructure.
-8. Recommend safe, project-specific remediation.
-9. Require human approval before changes.
+1. Analyze every supplied diagnostic file.
+2. Identify the exact failed command and error.
+3. Separate confirmed facts from possible causes.
+4. Never invent evidence.
+5. Do not suggest Kubernetes or ECS.
+6. Never execute commands or modify infrastructure.
+7. Never recommend blindly stopping containers.
+8. Require human approval for every remediation.
 
-Generate a Markdown incident report containing:
+Write a practical Markdown incident report containing:
 
 1. Failure Summary
 2. Failed Pipeline Stage
 3. Confirmed Root Cause
 4. Exact Log Evidence
 5. Why the Failure Occurred
-6. Recommended Fix for This Architecture
+6. Recommended Fix
 7. Validation Steps
 8. Human Approval Required
 
-If the logs show a port conflict, identify the port and explain
-how to safely investigate which process or container owns it.
-Do not recommend blindly stopping containers.
+The report is advisory. It does not authorize any infrastructure changes.
 """
             },
             {
@@ -177,16 +167,77 @@ Do not recommend blindly stopping containers.
     return response.choices[0].message.content
 
 
+def create_remediation_plan(logs):
+    """
+    Deterministic allowlist:
+    The LLM cannot choose shell commands or arbitrary actions.
+    Only explicitly supported failure signatures produce an action.
+    """
+
+    port_conflict = re.search(
+        r"Bind for 0\.0\.0\.0:8081 failed: port is already allocated",
+        logs,
+        re.IGNORECASE
+    )
+
+    if port_conflict:
+        return {
+            "schema_version": 1,
+            "status": "approval_required",
+            "failure_stage": "ec2_deployment",
+            "detected_issue": "host_port_8081_already_allocated",
+            "action": "deploy_candidate_on_alternate_port",
+            "candidate_host_port": 8082,
+            "human_approval_required": True,
+            "evidence": (
+                "Docker reported: Bind for 0.0.0.0:8081 failed: "
+                "port is already allocated."
+            ),
+            "safety_checks": [
+                "Verify host port 8082 is available on EC2.",
+                "Keep the existing bankapp container running during candidate validation.",
+                "Validate the candidate before replacing the existing application.",
+                "Do not modify the MySQL container or its data."
+            ]
+        }
+
+    return {
+        "schema_version": 1,
+        "status": "manual_investigation_required",
+        "failure_stage": "unknown_or_unsupported",
+        "detected_issue": "no_allowlisted_remediation_matched",
+        "action": "manual_investigation_required",
+        "human_approval_required": True,
+        "evidence": "No supported failure signature was detected.",
+        "safety_checks": [
+            "Review the AI incident report.",
+            "Investigate the failure manually.",
+            "Do not execute automatic infrastructure changes."
+        ]
+    }
+
+
 def main():
     try:
         logs = collect_logs()
+
         report = analyze_failure(logs)
+        plan = create_remediation_plan(logs)
 
         REPORT_FILE.parent.mkdir(parents=True, exist_ok=True)
+
         REPORT_FILE.write_text(report, encoding="utf-8")
+
+        PLAN_FILE.write_text(
+            json.dumps(plan, indent=2),
+            encoding="utf-8"
+        )
 
         print("\nAI failure analysis completed.")
         print(f"Report saved to: {REPORT_FILE}")
+        print(f"Remediation plan saved to: {PLAN_FILE}")
+        print(f"Proposed action: {plan['action']}")
+        print(f"Plan status: {plan['status']}")
 
     except Exception as error:
         print(f"AI analysis failed: {error}")

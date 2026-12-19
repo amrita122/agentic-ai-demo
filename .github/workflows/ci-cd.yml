@@ -10,7 +10,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   ci:
@@ -46,11 +45,16 @@ jobs:
             ci-build.log
             target/surefire-reports/
           if-no-files-found: ignore
-  cd:
+
+  build-image:
     name: Build and Push Docker Image
     needs: ci
     if: github.event_name == 'push' && github.ref == 'refs/heads/agentic-ai-cicd'
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
 
     steps:
       - name: Checkout source code
@@ -77,7 +81,24 @@ jobs:
             --tag "$IMAGE" \
             . 2>&1 | tee cd-build-push.log
 
-      - name: Deploy to EC2
+      - name: Upload image build failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-build-failure-logs
+          path: cd-build-push.log
+          if-no-files-found: ignore
+
+  deploy:
+    name: Deploy to EC2
+    needs: build-image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Deploy application
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
@@ -104,6 +125,7 @@ jobs:
               set -e
               docker pull $IMAGE
               docker rm -f bankapp-candidate 2>/dev/null || true
+
               docker run -d \
                 --name bankapp-candidate \
                 --network bankapp \
@@ -119,24 +141,31 @@ jobs:
               docker update --restart unless-stopped bankapp
             " 2>&1 | tee cd-deploy.log
 
-      - name: Upload CD failure logs
+      - name: Upload deployment failure logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: cd-failure-logs
-          path: |
-            cd-build-push.log
-            cd-deploy.log
+          name: cd-deployment-failure-logs
+          path: cd-deploy.log
           if-no-files-found: ignore
-  
+
   ai-analysis:
     name: AI Failure Analysis
     runs-on: ubuntu-latest
-    needs: [ci, cd]
-    if: always() && (needs.ci.result == 'failure' || needs.cd.result == 'failure')
+    needs: [ci, build-image, deploy]
+    if: >-
+      always() &&
+      (
+        needs.ci.result == 'failure' ||
+        needs.build-image.result == 'failure' ||
+        needs.deploy.result == 'failure'
+      )
 
     permissions:
       contents: read
+
+    outputs:
+      remediation_action: ${{ steps.plan.outputs.action }}
 
     steps:
       - name: Checkout source code
@@ -160,11 +189,119 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: python ai-agent/agent.py
 
-      - name: Upload AI analysis report
+      - name: Read remediation action
+        id: plan
+        run: |
+          ACTION=$(jq -r '.action' ai-agent/remediation.json)
+          echo "action=$ACTION" >> "$GITHUB_OUTPUT"
+          echo "Proposed remediation: $ACTION"
+
+      - name: Upload AI analysis and remediation plan
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ai-failure-analysis-report
-          path: ai-agent/report.md
-          if-no-files-found: ignore
+          path: |
+            ai-agent/report.md
+            ai-agent/remediation.json
+          if-no-files-found: warn
 
+  remediation:
+    name: Human-Approved AI Remediation
+    needs: ai-analysis
+    if: >-
+      needs.ai-analysis.result == 'success' &&
+      needs.ai-analysis.outputs.remediation_action == 'deploy_candidate_on_alternate_port' &&
+      github.event_name == 'push'
+
+    runs-on: ubuntu-latest
+
+    environment:
+      name: ai-remediation-approval
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Download AI remediation plan
+        uses: actions/download-artifact@v4
+        with:
+          name: ai-failure-analysis-report
+          path: ai-output
+
+      - name: Validate allowlisted remediation plan
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PLAN="ai-output/remediation.json"
+
+          jq -e '
+            .schema_version == 1 and
+            .status == "approval_required" and
+            .action == "deploy_candidate_on_alternate_port" and
+            .candidate_host_port == 8082 and
+            .human_approval_required == true
+          ' "$PLAN" > /dev/null
+
+          echo "Remediation plan passed validation."
+          echo "Only the predefined candidate deployment action is permitted."
+
+      - name: Execute approved candidate deployment
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+          IMAGE: ghcr.io/amrita122/agentic-ai-demo:${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            "$EC2_USER@$EC2_HOST" "
+              set -euo pipefail
+
+              echo 'Checking existing application...'
+              docker inspect -f '{{.State.Running}}' bankapp | grep -qx true
+
+              echo 'Checking candidate port...'
+              if ss -ltn | grep -q ':8082'; then
+                echo 'Port 8082 is already in use. Aborting.'
+                exit 1
+              fi
+
+              docker pull $IMAGE
+              docker rm -f bankapp-candidate 2>/dev/null || true
+
+              echo 'Starting approved candidate deployment...'
+              docker run -d \
+                --name bankapp-candidate \
+                --network bankapp \
+                -p 8082:8080 \
+                --env-file /home/ubuntu/bankapp.env \
+                $IMAGE
+
+              sleep 15
+
+              if ! curl -fsS http://localhost:8082/login; then
+                echo 'Candidate health check failed.'
+                docker logs bankapp-candidate
+                docker rm -f bankapp-candidate
+                exit 1
+              fi
+
+              echo 'Candidate health check passed.'
+              echo 'Existing bankapp on port 8081 was not modified.'
+            "
