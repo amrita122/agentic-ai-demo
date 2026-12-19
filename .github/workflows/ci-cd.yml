@@ -90,15 +90,20 @@ jobs:
           if-no-files-found: ignore
 
   deploy:
-    name: Deploy to EC2
+    name: Deploy to EC2 (AI Recovery Enabled)
     needs: build-image
     runs-on: ubuntu-latest
+
+    outputs:
+      deployment_outcome: ${{ steps.deploy_app.outcome }}
 
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
 
       - name: Deploy application
+        id: deploy_app
+        continue-on-error: true
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
@@ -107,7 +112,7 @@ jobs:
           IMAGE: ghcr.io/amrita122/agentic-ai-demo:${{ github.sha }}
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
 
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
@@ -142,12 +147,13 @@ jobs:
             " 2>&1 | tee cd-deploy.log
 
       - name: Upload deployment failure logs
-        if: failure()
+        if: steps.deploy_app.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: cd-deployment-failure-logs
           path: cd-deploy.log
           if-no-files-found: ignore
+
 
   ai-analysis:
     name: AI Failure Analysis
@@ -158,7 +164,7 @@ jobs:
       (
         needs.ci.result == 'failure' ||
         needs.build-image.result == 'failure' ||
-        needs.deploy.result == 'failure'
+        needs.deploy.outputs.deployment_outcome == 'failure'
       )
 
     permissions:
@@ -291,3 +297,61 @@ jobs:
             -o StrictHostKeyChecking=yes \
             "$EC2_USER@$EC2_HOST" \
             "IMAGE='$IMAGE' bash /home/ubuntu/remediate.sh"
+  final-status:
+    name: Final CI/CD Status
+    needs: [ci, build-image, deploy, ai-analysis, remediation]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Evaluate pipeline result
+        env:
+          CI_RESULT: ${{ needs.ci.result }}
+          BUILD_RESULT: ${{ needs.build-image.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          DEPLOY_OUTCOME: ${{ needs.deploy.outputs.deployment_outcome }}
+          AI_RESULT: ${{ needs.ai-analysis.result }}
+          REMEDIATION_RESULT: ${{ needs.remediation.result }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          echo "CI: $CI_RESULT"
+          echo "Build: $BUILD_RESULT"
+          echo "Deploy job: $DEPLOY_RESULT"
+          echo "Deploy step: $DEPLOY_OUTCOME"
+          echo "AI analysis: $AI_RESULT"
+          echo "Remediation: $REMEDIATION_RESULT"
+
+          if [[ "$CI_RESULT" != "success" ]]; then
+            echo "CI failed."
+            exit 1
+          fi
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            echo "CI validation passed for pull request."
+            exit 0
+          fi
+
+          if [[ "$BUILD_RESULT" != "success" ]]; then
+            echo "Docker image build failed."
+            exit 1
+          fi
+
+          if [[ "$DEPLOY_RESULT" != "success" ]]; then
+            echo "Deployment job failed."
+            exit 1
+          fi
+
+          if [[ "$DEPLOY_OUTCOME" == "success" ]]; then
+            echo "Deployment successful without remediation."
+            exit 0
+          fi
+
+          if [[ "$DEPLOY_OUTCOME" == "failure" && "$REMEDIATION_RESULT" == "success" ]]; then
+            echo "Original deployment failed, but approved AI remediation recovered it."
+            exit 0
+          fi
+
+          echo "Deployment was not successfully recovered."
+          exit 1
