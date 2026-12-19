@@ -210,6 +210,7 @@ jobs:
     name: Human-Approved AI Remediation
     needs: ai-analysis
     if: >-
+      always() &&
       needs.ai-analysis.result == 'success' &&
       needs.ai-analysis.outputs.remediation_action == 'deploy_candidate_on_alternate_port' &&
       github.event_name == 'push'
