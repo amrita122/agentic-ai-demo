@@ -224,6 +224,9 @@ jobs:
       contents: read
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download AI remediation plan
         uses: actions/download-artifact@v4
         with:
@@ -246,15 +249,13 @@ jobs:
           ' "$PLAN" > /dev/null
 
           echo "Remediation plan passed validation."
-          echo "Only the predefined candidate deployment action is permitted."
 
-      - name: Execute approved candidate deployment
+      - name: Transfer remediation script to EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
           EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
-          IMAGE: ghcr.io/amrita122/agentic-ai-demo:${{ github.sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -268,41 +269,25 @@ jobs:
           printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
+          scp -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            ai-agent/remediate.sh \
+            "$EC2_USER@$EC2_HOST:/home/ubuntu/remediate.sh"
+
+      - name: Execute approved remediation script
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+          IMAGE: ghcr.io/amrita122/agentic-ai-demo:${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
           ssh -i ~/.ssh/deploy_key \
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes \
-            "$EC2_USER@$EC2_HOST" "
-              set -euo pipefail
-
-              echo 'Checking existing application...'
-              docker inspect -f '{{.State.Running}}' bankapp | grep -qx true
-
-              echo 'Checking candidate port...'
-              if ss -ltn | grep -q ':8082'; then
-                echo 'Port 8082 is already in use. Aborting.'
-                exit 1
-              fi
-
-              docker pull $IMAGE
-              docker rm -f bankapp-candidate 2>/dev/null || true
-
-              echo 'Starting approved candidate deployment...'
-              docker run -d \
-                --name bankapp-candidate \
-                --network bankapp \
-                -p 8082:8080 \
-                --env-file /home/ubuntu/bankapp.env \
-                $IMAGE
-
-              sleep 15
-
-              if ! curl -fsS http://localhost:8082/login; then
-                echo 'Candidate health check failed.'
-                docker logs bankapp-candidate
-                docker rm -f bankapp-candidate
-                exit 1
-              fi
-
-              echo 'Candidate health check passed.'
-              echo 'Existing bankapp on port 8081 was not modified.'
-            "
+            "$EC2_USER@$EC2_HOST" \
+            "IMAGE='$IMAGE' bash /home/ubuntu/remediate.sh"
