@@ -88,7 +88,6 @@ jobs:
           name: image-build-failure-logs
           path: cd-build-push.log
           if-no-files-found: ignore
-
   deploy:
     name: Deploy to EC2 (AI Recovery Enabled)
     needs: build-image
@@ -101,7 +100,7 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Deploy application
+      - name: Deploy application safely
         id: deploy_app
         continue-on-error: true
         env:
@@ -123,28 +122,19 @@ jobs:
           printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
+          scp -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            ai-agent/remediate.sh \
+            "$EC2_USER@$EC2_HOST:/home/ubuntu/remediate.sh" \
+            2>&1 | tee cd-deploy.log
+
           ssh -i ~/.ssh/deploy_key \
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes \
-            "$EC2_USER@$EC2_HOST" "
-              set -e
-              docker pull $IMAGE
-              docker rm -f bankapp-candidate 2>/dev/null || true
-
-              docker run -d \
-                --name bankapp-candidate \
-                --network bankapp \
-                -p 8081:8080 \
-                --env-file /home/ubuntu/bankapp.env \
-                $IMAGE
-
-              sleep 15
-              curl -f http://localhost:8081/login
-
-              docker rm -f bankapp
-              docker rename bankapp-candidate bankapp
-              docker update --restart unless-stopped bankapp
-            " 2>&1 | tee cd-deploy.log
+            "$EC2_USER@$EC2_HOST" \
+            "IMAGE='$IMAGE' bash /home/ubuntu/remediate.sh" \
+            2>&1 | tee -a cd-deploy.log
 
       - name: Upload deployment failure logs
         if: steps.deploy_app.outcome == 'failure'
@@ -153,7 +143,6 @@ jobs:
           name: cd-deployment-failure-logs
           path: cd-deploy.log
           if-no-files-found: ignore
-
 
   ai-analysis:
     name: AI Failure Analysis
