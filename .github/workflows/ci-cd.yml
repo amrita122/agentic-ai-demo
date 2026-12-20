@@ -30,6 +30,11 @@ jobs:
       - name: Make Maven Wrapper executable
         run: chmod +x mvnw
 
+      - name: TEST - Simulate CI failure
+        run: |
+          echo "ERROR: Simulated Maven compilation failure for AI agent testing" | tee ci-build.log
+          exit 1
+
       - name: Build and run tests
         shell: bash
         run: |
